@@ -1,4 +1,4 @@
-"""Run scJoint on cells from strata shared by RNA and ATAC.
+"""Retrain scJoint on selected RNA and ATAC cells.
 
 scJoint is a script, not a package: we clone a pinned commit, overwrite its
 `config.py`, patch its progress bar, and run `main.py`.
@@ -6,10 +6,12 @@ scJoint is a script, not a package: we clone a pinned commit, overwrite its
 
 import subprocess
 import sys
+from pathlib import Path
 
 import numpy as np
 import pandas as pd
 from scipy import sparse
+from sklearn.decomposition import PCA
 
 REPO_URL = "https://github.com/SydneyBioX/scJoint.git"
 COMMIT = "cbbfa5d7e7faa35f3d725bd5257507a01a22810f"
@@ -36,28 +38,25 @@ class Config:
         self.atac_labels = []
         self.rna_protein_paths = []
         self.atac_protein_paths = []
-        self.batch_size = 256
+        self.batch_size = {batch_size}
         self.lr_stage1 = 0.01
         self.lr_stage3 = 0.01
         self.lr_decay_epoch = 20
-        self.epochs_stage1 = 10
-        self.epochs_stage3 = 10
+        self.epochs_stage1 = {epochs_stage1}
+        self.epochs_stage3 = {epochs_stage3}
         self.p = 0.8
         self.embedding_size = {n_dims}
         self.momentum = 0.9
         self.center_weight = 1
         self.with_crossentorpy = True
-        self.seed = 1
+        self.seed = {seed}
         self.checkpoint = ''
 """
 
 
 def write_inputs(rna, atac, in_dir):
-    """Save binary + integer data to run scJoint on"""
-    # drop cells that aren't annotated
+    """Export binary common-gene inputs and labels in selected cell order."""
     in_dir.mkdir(parents=True, exist_ok=True)
-    rna = rna[rna.obs["scjoint_eligible"].to_numpy()]
-    atac = atac[atac.obs["scjoint_eligible"].to_numpy()]
     genes = sorted(set(rna.var_names) & set(atac.var_names))
 
     # save to disk
@@ -80,9 +79,16 @@ def clone(repo):
     utils.write_text(utils.read_text().replace(STTY_CALL, TERM_WIDTH_CALL))
 
 
-def run(repo, in_dir, n_genes, n_types):
-    """Train scJoint in `repo`. Returns (rna, atac) embeddings."""
-    config = CONFIG.format(in_dir=in_dir.resolve(), n_genes=n_genes, n_types=n_types, n_dims=N_DIMS)
+def run(
+    repo, in_dir, n_genes, n_types, *, batch_size=32,
+    epochs_stage1=10, epochs_stage3=10, seed=1,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Train scJoint and return native RNA and ATAC embeddings in input order."""
+    config = CONFIG.format(
+        in_dir=in_dir.resolve(), n_genes=n_genes, n_types=n_types, n_dims=N_DIMS,
+        batch_size=batch_size, epochs_stage1=epochs_stage1,
+        epochs_stage3=epochs_stage3, seed=seed,
+    )
     (repo / "config.py").write_text(config)
     subprocess.run([sys.executable, "main.py"], cwd=repo, check=True)
     rna = np.loadtxt(repo / "output" / "rna_matrix_embeddings.txt", ndmin=2)
@@ -90,9 +96,115 @@ def run(repo, in_dir, n_genes, n_types):
     return rna, atac
 
 
-def add_embeddings(adata, embedding):
-    """Store the embedding in `obsm['X_scjoint']` and `obs['scjoint_1'...]`"""
-    coords = np.full((adata.n_obs, N_DIMS), np.nan)
-    coords[adata.obs["scjoint_eligible"].to_numpy()] = embedding
-    adata.obsm["X_scjoint"] = coords
-    adata.obs[[f"scjoint_{i}" for i in range(1, N_DIMS + 1)]] = coords
+class ScJointIntegrator:
+    """Retrain scJoint and project pooled native embeddings onto two coordinates.
+
+    Parameters
+    ----------
+    work_dir : str or pathlib.Path
+        Parent of the reusable ``scjoint/`` and ``scjoint_inputs/`` directories.
+        Each fit overwrites training inputs and outputs.
+    batch_size : int, default=32
+        Number of cells per scJoint training batch.
+    epochs_stage1, epochs_stage3 : int, default=10
+        Training epochs for each scJoint stage.
+    random_state : int, default=1
+        Training seed and default seed for conditioning-row bootstrap. This
+        does not seed measurement draws from component simulators.
+
+    Attributes
+    ----------
+    embeddings_ : dict of str to numpy.ndarray
+        Native 64-dimensional embeddings, in each modality's input cell order.
+    pca_ : sklearn.decomposition.PCA
+        Two-component PCA fitted to the pooled RNA and ATAC embeddings.
+    coordinates_ : dict of str to pandas.DataFrame
+        Cell-indexed ``latent_1`` and ``latent_2`` coordinates.
+    reference_obs_ : pandas.DataFrame
+        Pooled coordinates, tissue, cell type, and source modality for bootstrap.
+
+    Examples
+    --------
+    >>> integrator = ScJointIntegrator("data/raw", batch_size=32)
+    >>> coordinates = integrator.fit_transform({"rna": rna, "atac": atac})
+    >>> conditioning = integrator.sample(200, random_state=1)
+    """
+
+    def __init__(
+        self, work_dir, *, batch_size=32, epochs_stage1=10,
+        epochs_stage3=10, random_state=1,
+    ):
+        self.work_dir = Path(work_dir)
+        self.batch_size = batch_size
+        self.epochs_stage1 = epochs_stage1
+        self.epochs_stage3 = epochs_stage3
+        self.random_state = random_state
+
+    def fit_transform(self, modalities) -> dict[str, pd.DataFrame]:
+        """Train on selected cells and return a pooled-PCA coordinate system.
+
+        Parameters
+        ----------
+        modalities : mapping of str to anndata.AnnData
+            Selected ``rna`` and ``atac`` cells with shared genes and observation
+            columns ``tissue`` and ``cell_type``. Original matrices are unchanged;
+            only the temporary integration inputs are binarized.
+
+        Returns
+        -------
+        dict of str to pandas.DataFrame
+            Two coordinates per cell, indexed in each input's cell order. For
+            pooled embeddings :math:`E`, coordinates are :math:`(E-\\bar E)V_2`,
+            where :math:`V_2` contains the leading two pooled PCA directions.
+        """
+        repo = self.work_dir / "scjoint"
+        in_dir = self.work_dir / "scjoint_inputs"
+        n_genes, n_types = write_inputs(modalities["rna"], modalities["atac"], in_dir)
+        clone(repo)
+        rna, atac = run(
+            repo, in_dir, n_genes, n_types, batch_size=self.batch_size,
+            epochs_stage1=self.epochs_stage1, epochs_stage3=self.epochs_stage3,
+            seed=self.random_state,
+        )
+        self.embeddings_ = {"rna": rna, "atac": atac}
+        self.pca_ = PCA(n_components=2, svd_solver="full")
+        projected = self.pca_.fit_transform(np.concatenate([rna, atac]))
+        self.coordinates_ = {}
+        reference = []
+        offset = 0
+        for name in ("rna", "atac"):
+            data = modalities[name]
+            coordinates = pd.DataFrame(
+                projected[offset:offset + data.n_obs], index=data.obs_names,
+                columns=["latent_1", "latent_2"],
+            )
+            self.coordinates_[name] = coordinates
+            reference.append(
+                coordinates.join(data.obs[["tissue", "cell_type"]])
+                .assign(source_modality=name)
+            )
+            offset += data.n_obs
+        self.reference_obs_ = pd.concat(reference)
+        return self.coordinates_
+
+    def sample(self, n, random_state=None) -> pd.DataFrame:
+        """Bootstrap whole reference rows with new synthetic cell IDs.
+
+        Parameters
+        ----------
+        n : int
+            Number of conditioning rows to draw with replacement.
+        random_state : int, optional
+            Local NumPy seed; defaults to the integrator's training seed.
+
+        Returns
+        -------
+        pandas.DataFrame
+            Coordinates and their corresponding metadata, indexed by new IDs.
+            This samples the empirical reference distribution, not a fitted
+            continuous latent density.
+        """
+        rng = np.random.default_rng(self.random_state if random_state is None else random_state)
+        sampled = self.reference_obs_.iloc[rng.integers(len(self.reference_obs_), size=n)].copy()
+        sampled.index = pd.Index([f"synthetic:{i}" for i in range(n)])
+        return sampled
