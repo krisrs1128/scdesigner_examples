@@ -21,30 +21,48 @@ STATISTICS = ("s0_auto", "s0_fixed", "s1")
 REAL, SIM, PILOT = 0, 1, 2
 
 
-def control_p_value(real: float, reference: Sequence[float]) -> float:
-    """Share of the control at or below ``real``, counting ``real`` itself.
+def control_p_value(real: float, reference: Sequence[float], tail: str = "lower") -> float:
+    """Share of the reference at least as extreme as ``real``, counting ``real`` itself.
 
     Parameters
     ----------
     real : float
         Statistic of the real data.
     reference : sequence of float
-        Statistics from the ``s = 0`` control.
+        Statistics simulated under the null.
+    tail : {"lower", "upper"}
+        Which side counts as extreme: values ``<= real`` or ``>= real``.
 
     Returns
     -------
     float
-        ``(1 + #{reference <= real}) / (1 + len(reference))``. A real statistic
-        below every control value gives ``1 / (1 + len(reference))``.
+        ``(1 + #{extreme reference values}) / (1 + len(reference))``.
     """
     reference = np.asarray(reference, dtype=float)
-    return float((1 + np.sum(reference <= real)) / (1 + reference.size))
+    extreme = reference >= real if check_tail(tail) == "upper" else reference <= real
+    return float((1 + np.sum(extreme)) / (1 + reference.size))
 
 
-def power_at(reference: Sequence[float], alternative: Sequence[float], alpha: float = 0.05) -> float:
-    """Share of ``alternative`` strictly below the ``alpha`` quantile of ``reference``."""
-    cutoff = np.quantile(np.asarray(reference, dtype=float), alpha)
-    return float(np.mean(np.asarray(alternative, dtype=float) < cutoff))
+def check_tail(tail: str) -> str:
+    """Return ``tail`` if it is ``"lower"`` or ``"upper"``."""
+    if tail not in ("lower", "upper"):
+        raise ValueError("tail must be 'lower' or 'upper'")
+    return tail
+
+
+def power_at(
+    reference: Sequence[float], alternative: Sequence[float], alpha: float = 0.05, tail: str = "lower"
+) -> float:
+    """Share of ``alternative`` strictly beyond the level-``alpha`` cutoff of ``reference``.
+
+    The cutoff is the ``alpha`` quantile for ``tail="lower"`` and the
+    ``1 - alpha`` quantile for ``tail="upper"``.
+    """
+    reference = np.asarray(reference, dtype=float)
+    alternative = np.asarray(alternative, dtype=float)
+    if check_tail(tail) == "upper":
+        return float(np.mean(alternative > np.quantile(reference, 1 - alpha)))
+    return float(np.mean(alternative < np.quantile(reference, alpha)))
 
 
 def fixed_k(k_auto: Sequence[int], cap: int = 30) -> int:
@@ -165,27 +183,37 @@ def run_study(
     return table.sort_values(["source", "s", "draw"], na_position="last").reset_index(drop=True)
 
 
-def real_p_values(results: pd.DataFrame, statistics=STATISTICS) -> pd.Series:
-    """Control p-value of the median real statistic, per statistic.
+def null_runs(results: pd.DataFrame, null_s: float) -> pd.DataFrame:
+    """Simulated runs at the null strength ``null_s``."""
+    runs = results[(results["source"] == "sim") & np.isclose(results["s"], null_s)]
+    if runs.empty:
+        raise ValueError(f"no simulated runs at s = {null_s}")
+    return runs
 
-    The reference is the statistic over the simulated ``s = 0`` runs.
-    """
+
+def real_p_values(
+    results: pd.DataFrame, statistics=STATISTICS, *, null_s: float = 0, tail: str = "lower"
+) -> pd.Series:
+    """P-value of the median real statistic against the runs at ``s = null_s``."""
     real = results[results["source"] == "real"]
-    control = results[(results["source"] == "sim") & (results["s"] == 0)]
+    null = null_runs(results, null_s)
     return pd.Series(
-        {name: control_p_value(real[name].median(), control[name]) for name in statistics}
+        {name: control_p_value(real[name].median(), null[name], tail) for name in statistics}
     )
 
 
-def power_table(results: pd.DataFrame, alpha: float = 0.05, statistics=STATISTICS) -> pd.DataFrame:
-    """Power at level ``alpha`` of each statistic at every simulated ``s``.
+def power_table(
+    results: pd.DataFrame, alpha: float = 0.05, statistics=STATISTICS, *,
+    null_s: float = 0, tail: str = "lower",
+) -> pd.DataFrame:
+    """Rejection rate at level ``alpha`` of each statistic at every simulated ``s``.
 
-    Power is the share of runs below the ``alpha`` quantile of the ``s = 0`` runs.
+    The cutoff comes from the runs at ``s = null_s``; see :func:`power_at`.
     """
     sim = results[results["source"] == "sim"]
-    control = sim[sim["s"] == 0]
+    null = null_runs(results, null_s)
     table = {
-        name: {s: power_at(control[name], group[name], alpha) for s, group in sim.groupby("s")}
+        name: {s: power_at(null[name], group[name], alpha, tail) for s, group in sim.groupby("s")}
         for name in statistics
     }
     out = pd.DataFrame(table)
