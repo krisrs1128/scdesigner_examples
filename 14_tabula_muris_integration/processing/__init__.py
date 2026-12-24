@@ -1,1 +1,1 @@
-"""Process the Tabula Muris and Cusanovich data."""
+"""Helpers for the Tabula Muris integration notebook."""
